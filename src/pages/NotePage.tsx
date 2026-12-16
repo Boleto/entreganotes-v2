@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 
@@ -9,6 +9,7 @@ export function NotePage() {
   const [content, setContent] = useState('');
   const [status, setStatus] = useState<SaveStatus>('Carregando...');
   const [loaded, setLoaded] = useState(false);
+  const isRemoteUpdateRef = useRef(false);
 
   // 1. Busca a nota no banco quando a página abre
   useEffect(() => {
@@ -42,9 +43,46 @@ export function NotePage() {
     };
   }, [slug]);
 
-  // 2. Salva automaticamente 600ms depois que você para de digitar
+  // 2. Escuta atualizações em tempo real de outras abas/dispositivos
+  useEffect(() => {
+    if (!slug) return;
+
+    const channel = supabase
+      .channel(`note-${slug}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notes',
+          filter: `slug=eq.${slug}`,
+        },
+        (payload) => {
+          const updated = payload.new as { content?: string };
+          if (typeof updated?.content === 'string') {
+            setContent((atual) => {
+              if (atual === updated.content) return atual;
+              isRemoteUpdateRef.current = true;
+              return updated.content!;
+            });
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [slug]);
+
+  // 3. Salva automaticamente 600ms depois que você para de digitar
   useEffect(() => {
     if (!loaded) return;
+
+    if (isRemoteUpdateRef.current) {
+      isRemoteUpdateRef.current = false;
+      return;
+    }
 
     setStatus('Salvando...');
     const timer = setTimeout(async () => {
