@@ -1,30 +1,139 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import type { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
 
-type SaveStatus = 'Carregando...' | 'Salvo' | 'Salvando...' | 'Erro ao salvar';
+type SaveStatus =
+  | 'Carregando...'
+  | 'Salvo'
+  | 'Salvando...'
+  | 'Erro ao carregar'
+  | 'Erro ao salvar';
+
+const SAVE_DELAY_MS = 600;
+
+function createClientId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+}
 
 export function NotePage() {
-  const { '*': slug = '' } = useParams();
+  const { '*': rawSlug = '' } = useParams();
+  const slug = rawSlug.trim().replace(/^\/+|\/+$/g, '');
+
   const [content, setContent] = useState('');
   const [status, setStatus] = useState<SaveStatus>('Carregando...');
   const [loaded, setLoaded] = useState(false);
-  const isRemoteUpdateRef = useRef(false);
 
-  // 1. Busca a nota no banco quando a página abre
+  const clientIdRef = useRef(createClientId());
+  const channelRef = useRef<RealtimeChannel | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const saveSeqRef = useRef(0);
+  const isDirtyRef = useRef(false);
+
+  // 1. Carrega a nota via RPC (sem gravar nada ao abrir)
   useEffect(() => {
     let active = true;
+
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+
+    saveSeqRef.current += 1;
+    isDirtyRef.current = false;
     setLoaded(false);
+    setContent('');
     setStatus('Carregando...');
 
+    if (!slug) {
+      setStatus('Erro ao carregar');
+      return;
+    }
+
     async function fetchNote() {
-      const { data, error } = await supabase
-        .from('notes')
-        .select('content')
-        .eq('slug', slug)
-        .maybeSingle();
+      const { data, error } = await supabase.rpc('get_note', { p_slug: slug });
 
       if (!active) return;
+
+      if (error) {
+        console.error(error);
+        setStatus('Erro ao carregar');
+        return;
+      }
+
+      setContent(typeof data === 'string' ? data : '');
+      setStatus('Salvo');
+      setLoaded(true);
+    }
+
+    fetchNote();
+
+    return () => {
+      active = false;
+      saveSeqRef.current += 1;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, [slug]);
+
+  // 2. Sync em tempo real via Broadcast (funciona com RLS fechada e sem eco próprio)
+  useEffect(() => {
+    if (!slug) return;
+
+    const channel = supabase
+      .channel(`note:${slug}`, {
+        config: { broadcast: { self: false } },
+      })
+      .on('broadcast', { event: 'note_updated' }, ({ payload }) => {
+        const data = payload as { content?: string; clientId?: string } | undefined;
+        if (!data || typeof data.content !== 'string') return;
+        if (data.clientId === clientIdRef.current) return;
+
+        // Não sobrescreve enquanto há digitação pendente no debounce local
+        if (isDirtyRef.current) return;
+
+        setContent((atual) => (atual === data.content ? atual : data.content!));
+        setStatus('Salvo');
+      })
+      .subscribe();
+
+    channelRef.current = channel;
+
+    return () => {
+      channelRef.current = null;
+      supabase.removeChannel(channel);
+    };
+  }, [slug]);
+
+  // 3. Só agenda salvamento quando o usuário realmente digita
+  function handleChange(e: ChangeEvent<HTMLTextAreaElement>) {
+    const nextValue = e.target.value;
+    setContent(nextValue);
+
+    if (!loaded || !slug) return;
+
+    isDirtyRef.current = true;
+    setStatus('Salvando...');
+
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+
+    const currentSeq = ++saveSeqRef.current;
+    const targetSlug = slug;
+
+    saveTimerRef.current = window.setTimeout(async () => {
+      saveTimerRef.current = null;
+
+      const { error } = await supabase.rpc('save_note', {
+        p_slug: targetSlug,
+        p_content: nextValue,
+      });
+
+      // Descarta resposta antiga se o usuário já digitou algo novo ou trocou de nota
+      if (currentSeq !== saveSeqRef.current) return;
 
       if (error) {
         console.error(error);
@@ -32,76 +141,19 @@ export function NotePage() {
         return;
       }
 
-      setContent(data?.content ?? '');
+      isDirtyRef.current = false;
       setStatus('Salvo');
-      setLoaded(true);
-    }
 
-    fetchNote();
-    return () => {
-      active = false;
-    };
-  }, [slug]);
-
-  // 2. Escuta atualizações em tempo real de outras abas/dispositivos
-  useEffect(() => {
-    if (!slug) return;
-
-    const channel = supabase
-      .channel(`note-${slug}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'notes',
-          filter: `slug=eq.${slug}`,
+      void channelRef.current?.send({
+        type: 'broadcast',
+        event: 'note_updated',
+        payload: {
+          content: nextValue,
+          clientId: clientIdRef.current,
         },
-        (payload) => {
-          const updated = payload.new as { content?: string };
-          if (typeof updated?.content === 'string') {
-            setContent((atual) => {
-              if (atual === updated.content) return atual;
-              isRemoteUpdateRef.current = true;
-              return updated.content!;
-            });
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [slug]);
-
-  // 3. Salva automaticamente 600ms depois que você para de digitar
-  useEffect(() => {
-    if (!loaded) return;
-
-    if (isRemoteUpdateRef.current) {
-      isRemoteUpdateRef.current = false;
-      return;
-    }
-
-    setStatus('Salvando...');
-    const timer = setTimeout(async () => {
-      const { error } = await supabase.from('notes').upsert({
-        slug,
-        content,
-        updated_at: new Date().toISOString(),
       });
-
-      if (error) {
-        console.error(error);
-        setStatus('Erro ao salvar');
-      } else {
-        setStatus('Salvo');
-      }
-    }, 600);
-
-    return () => clearTimeout(timer);
-  }, [content, slug, loaded]);
+    }, SAVE_DELAY_MS);
+  }
 
   return (
     <div className="note-container">
@@ -115,7 +167,7 @@ export function NotePage() {
         className="note-editor"
         placeholder="Comece a digitar sua nota aqui..."
         value={content}
-        onChange={(e) => setContent(e.target.value)}
+        onChange={handleChange}
         disabled={!loaded}
         autoFocus
       />
